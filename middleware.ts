@@ -1,14 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
 
 const SESSION_COOKIE_NAME = "sigeko_admin_session";
-const SESSION_SECRET = process.env.SESSION_SECRET || "sigeko-secure-secret-admin-session-salt-2026";
+const MIN_SECRET_LENGTH = 32;
+
+/**
+ * Sitzungsschlüssel aus der Umgebung. Bewusst ohne Rückfallwert: ein Schlüssel, der im
+ * Quellcode steht, ist bei öffentlichem Repository ein allgemein bekannter Generalschlüssel.
+ * Fehlt er, wird jede Anfrage abgewiesen (siehe middleware()).
+ */
+function sessionSecret(): string | null {
+  const secret = process.env.SESSION_SECRET;
+  if (!secret || secret.length < MIN_SECRET_LENGTH) return null;
+  return secret;
+}
 
 /** Import HMAC key from the session secret — Web Crypto API (Edge compatible) */
-async function getHmacKey(): Promise<CryptoKey> {
+async function getHmacKey(secret: string): Promise<CryptoKey> {
   const enc = new TextEncoder();
   return crypto.subtle.importKey(
     "raw",
-    enc.encode(SESSION_SECRET),
+    enc.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["verify"]
@@ -35,15 +46,16 @@ function base64urlToStr(str: string): string {
 }
 
 /** Edge-compatible token verification using Web Crypto API (SubtleCrypto) */
-async function verifyTokenEdge(token: string): Promise<boolean> {
+async function verifyTokenEdge(token: string, secret: string | null): Promise<boolean> {
   try {
+    if (!secret) return false;
     const lastDot = token.lastIndexOf(".");
     if (lastDot === -1) return false;
 
     const dataPart = token.slice(0, lastDot);
     const sigPart = token.slice(lastDot + 1);
 
-    const key = await getHmacKey();
+    const key = await getHmacKey(secret);
     const enc = new TextEncoder();
 
     const sigBytes = base64urlToBytes(sigPart);
@@ -84,6 +96,20 @@ export async function middleware(request: NextRequest) {
     return NextResponse.next();
   }
 
+  // Ohne Sitzungsschlüssel lässt sich keine Sitzung prüfen oder erzeugen. Statt still mit einem
+  // allgemein bekannten Ersatzschlüssel weiterzulaufen, antwortet die App mit 503 – auch auf
+  // /login, damit der Healthcheck den Zustand meldet.
+  const secret = sessionSecret();
+  if (!secret) {
+    console.error(
+      "SESSION_SECRET fehlt oder ist kürzer als " + MIN_SECRET_LENGTH + " Zeichen – Anmeldung gesperrt."
+    );
+    return new NextResponse(
+      "SESSION_SECRET fehlt oder ist kürzer als " + MIN_SECRET_LENGTH + " Zeichen. Die Anmeldung ist gesperrt.",
+      { status: 503, headers: { "content-type": "text/plain; charset=utf-8" } }
+    );
+  }
+
   if (PUBLIC_PATHS.includes(pathname)) {
     return NextResponse.next();
   }
@@ -91,7 +117,7 @@ export async function middleware(request: NextRequest) {
   // Check session cookie
   const sessionCookie = request.cookies.get(SESSION_COOKIE_NAME);
   const isAuthenticated = sessionCookie?.value
-    ? await verifyTokenEdge(sessionCookie.value)
+    ? await verifyTokenEdge(sessionCookie.value, secret)
     : false;
 
   if (!isAuthenticated) {

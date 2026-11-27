@@ -3,8 +3,23 @@ import { cookies } from "next/headers";
 import { db as prisma } from "@/lib/db";
 
 const SESSION_COOKIE_NAME = "sigeko_admin_session";
-const SESSION_SECRET = process.env.SESSION_SECRET || "sigeko-secure-secret-admin-session-salt-2026";
 const SESSION_DURATION_HOURS = 24 * 7; // 7 days
+const MIN_SECRET_LENGTH = 32;
+
+/**
+ * Sitzungsschlüssel aus der Umgebung – ohne Rückfallwert. Ein Schlüssel im Quellcode wäre bei
+ * öffentlichem Repository ein allgemein bekannter Generalschlüssel; fehlt er, wird nichts
+ * signiert (der Aufruf wirft, die Prüfung liefert null).
+ */
+function sessionSecret(): string {
+  const secret = process.env.SESSION_SECRET;
+  if (!secret || secret.length < MIN_SECRET_LENGTH) {
+    throw new Error(
+      `SESSION_SECRET fehlt oder ist kürzer als ${MIN_SECRET_LENGTH} Zeichen – Anmeldung gesperrt.`
+    );
+  }
+  return secret;
+}
 
 export interface SessionPayload {
   userId: string;
@@ -48,7 +63,7 @@ export function signSessionToken(payload: Omit<SessionPayload, "exp">): string {
     exp: Math.floor(Date.now() / 1000) + SESSION_DURATION_HOURS * 3600,
   };
   const data = Buffer.from(JSON.stringify(fullPayload)).toString("base64url");
-  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(data).digest("base64url");
+  const sig = crypto.createHmac("sha256", sessionSecret()).update(data).digest("base64url");
   return `${data}.${sig}`;
 }
 
@@ -59,7 +74,7 @@ export function verifySessionToken(token: string): SessionPayload | null {
   try {
     const [data, sig] = token.split(".");
     if (!data || !sig) return null;
-    const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(data).digest("base64url");
+    const expectedSig = crypto.createHmac("sha256", sessionSecret()).update(data).digest("base64url");
     if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
       return null;
     }
@@ -121,7 +136,13 @@ export async function clearSessionCookie() {
 export async function ensureDefaultAdmin() {
   const count = await prisma.user.count();
   if (count === 0) {
-    const defaultPassword = process.env.DEFAULT_ADMIN_PASSWORD || "admin123";
+    const defaultPassword = process.env.DEFAULT_ADMIN_PASSWORD;
+    if (!defaultPassword) {
+      console.error(
+        "DEFAULT_ADMIN_PASSWORD fehlt – es wird kein Startkonto angelegt. Bitte in der .env setzen."
+      );
+      return;
+    }
     await prisma.user.create({
       data: {
         username: "admin",
@@ -132,6 +153,6 @@ export async function ensureDefaultAdmin() {
         isActive: true,
       },
     });
-    console.log("Created initial default admin account: admin / admin123");
+    console.log("Startkonto angelegt: admin (Passwort aus DEFAULT_ADMIN_PASSWORD)");
   }
 }
